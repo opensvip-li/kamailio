@@ -27,6 +27,7 @@
 #include <regex.h>
 #include <string.h>
 
+#include "trusted.h"
 #include "permissions.h"
 #include "hash.h"
 #include "../../core/config.h"
@@ -40,15 +41,74 @@
 
 #define TABLE_VERSION 6
 
-struct trusted_list ***perm_trust_table =
-		0; /* Pointer to current hash table pointer */
-struct trusted_list **perm_trust_table_1 = 0; /* Pointer to hash table 1 */
-struct trusted_list **perm_trust_table_2 = 0; /* Pointer to hash table 2 */
-
-
 static db1_con_t *perm_db_handle = 0;
 static db_func_t perm_dbf;
 
+struct trusted_hash_table **current_trusted_table =
+		NULL; /* pointer to the current hash table (to its pointer) */
+struct trusted_hash_table *trusted_table_1 = NULL; /* hash table 1 */
+struct trusted_hash_table *trusted_table_2 = NULL; /* hash table 2 */
+
+/**
+ * Serializes trusted table maintenance operations:
+ * - explicit RPC reloads
+ * - timer cleanup of the inactive table
+ *
+ * It must not be used in the normal lookup path (SIP traffic),
+ * e.g. for `allow_trusted()` / `match_hash_table()`
+ */
+static gen_lock_t *trusted_table_reload_lock = NULL;
+
+
+/**
+ * Locks design.
+ *
+ * Reload path:
+ * 1. take global maintenance lock;
+ * 2. use per-bucket locks internally through reinit/insert;
+ * 3. swap current table (global pointer);
+ * 4. release global maintenance lock;
+ *
+ * Timer handling:
+ * 1. take global maintenance lock;
+ * 2. clean inactive table through per-bucket locks;
+ * 3. release global maintenance lock;
+ *
+ * `allow_trusted()`/`match_hash_table()`:
+ * 1. no global lock;
+ * 2. only per-bucket lock for the matched bucket;
+ *
+ * `hash_table_rpc_print()`:
+ * 1. no global lock;
+ * 2. per-bucket locks while dumping;
+ */
+
+static int trusted_table_reload_lock_init(void)
+{
+	trusted_table_reload_lock = lock_alloc();
+	if(!trusted_table_reload_lock) {
+		LM_ERR("failed to allocate trusted table reload lock\n");
+		return -1;
+	}
+
+	if(!lock_init(trusted_table_reload_lock)) {
+		LM_ERR("failed to initialize trusted table reload lock\n");
+		lock_dealloc(trusted_table_reload_lock);
+		trusted_table_reload_lock = NULL;
+		return -1;
+	}
+
+	return 0;
+}
+static void trusted_table_reload_lock_destroy(void)
+{
+	if(!trusted_table_reload_lock)
+		return;
+
+	lock_destroy(trusted_table_reload_lock);
+	lock_dealloc(trusted_table_reload_lock);
+	trusted_table_reload_lock = NULL;
+}
 
 /*
  * Reload trusted table to new hash table and when done, make new hash table
@@ -61,18 +121,30 @@ int reload_trusted_table(void)
 	db_row_t *row;
 	db_val_t *val;
 
-	struct trusted_list **new_hash_table;
+	struct trusted_hash_table *new_trusted_table = NULL;
 	int i;
 	int priority;
-	int ret;
+	int ret = -1;
 
 	char *pattern, *ruri_pattern, *tag;
 #define TAG_BUF_SIZE 32
 	char tag_buf[TAG_BUF_SIZE];
 
-	if(perm_trust_table == 0) {
-		LM_ERR("in-memory hash table not initialized\n");
+	if(!trusted_table_reload_lock) {
+		LM_ERR("trusted table reload lock not initialized\n");
 		return -1;
+	}
+
+	lock_get(trusted_table_reload_lock);
+
+	if(current_trusted_table == NULL) {
+		LM_ERR("in-memory hash table not initialized\n");
+		goto done;
+	}
+
+	if(*current_trusted_table == NULL) {
+		LM_ERR("current trusted table not selected\n");
+		goto done;
 	}
 
 	if(perm_db_handle == 0) {
@@ -89,21 +161,32 @@ int reload_trusted_table(void)
 
 	if(perm_dbf.use_table(perm_db_handle, &perm_trusted_table) < 0) {
 		LM_ERR("failed to use trusted table\n");
-		return -1;
+		goto done;
 	}
 
 	if(perm_dbf.query(perm_db_handle, NULL, 0, NULL, cols, 0, 6, 0, &res) < 0) {
 		LM_ERR("failed to query database\n");
-		return -1;
+		goto done;
 	}
 
-	/* Choose new hash table and free its old contents */
-	if(*perm_trust_table == perm_trust_table_1) {
-		new_hash_table = perm_trust_table_2;
-	} else {
-		new_hash_table = perm_trust_table_1;
+	if(!trusted_table_1 || !trusted_table_2) {
+		LM_ERR("NULL pointer to one of the tables, critical error\n");
+		goto done;
 	}
-	empty_hash_table(new_hash_table);
+
+	/* Choose new hash table and clean its old contents */
+	if(*current_trusted_table == trusted_table_1) {
+		new_trusted_table = trusted_table_2;
+	} else {
+		new_trusted_table = trusted_table_1;
+	}
+
+	/* clean newly selected table,
+	 * then re-initialize buckets
+	 * for further usage with the new data */
+	if(trusted_table_reinit(new_trusted_table, PERM_HASH_SIZE)) {
+		goto done;
+	}
 
 	row = RES_ROWS(res);
 
@@ -251,14 +334,15 @@ int reload_trusted_table(void)
 		} else {
 			priority = (int)VAL_INT(val + 5);
 		}
-		if(hash_table_insert(new_hash_table, (char *)VAL_STRING(val),
+
+		if(hash_table_insert(new_trusted_table, (char *)VAL_STRING(val),
 				   (char *)VAL_STRING(val + 1), pattern, ruri_pattern, tag,
-				   priority)
-				== -1) {
-			LM_ERR("hash table problem\n");
-			perm_dbf.free_result(perm_db_handle, res);
-			empty_hash_table(new_hash_table);
-			return -1;
+				   priority)) {
+			LM_WARN("could not insert a new entry\n");
+
+			/* drop the partially populated inactive table */
+			trusted_table_free_buckets(new_trusted_table, false, true);
+			goto done;
 		}
 		LM_DBG("tuple <%s, %s, %s, %s, %s> inserted into trusted hash "
 			   "table\n",
@@ -266,19 +350,24 @@ int reload_trusted_table(void)
 				tag);
 	}
 
-	perm_dbf.free_result(perm_db_handle, res);
-
-	*perm_trust_table = new_hash_table;
+	*current_trusted_table = new_trusted_table;
 
 	LM_DBG("trusted table reloaded successfully.\n");
 
-	return 1;
+	ret = 1;
+	goto done;
 
 dberror:
 	LM_ERR("database problem - invalid record\n");
-	perm_dbf.free_result(perm_db_handle, res);
-	empty_hash_table(new_hash_table);
-	return -1;
+	if(new_trusted_table)
+		trusted_table_free_buckets(new_trusted_table, false, true);
+
+done:
+	if(res)
+		perm_dbf.free_result(perm_db_handle, res);
+
+	lock_release(trusted_table_reload_lock);
+	return ret;
 }
 
 void perm_ht_timer(unsigned int ticks, void *);
@@ -305,8 +394,11 @@ int init_trusted(void)
 		}
 	}
 
-	perm_trust_table_1 = perm_trust_table_2 = 0;
-	perm_trust_table = 0;
+	/* current table pointer */
+	current_trusted_table = NULL;
+	/* real tables */
+	trusted_table_1 = NULL;
+	trusted_table_2 = NULL;
 
 	if(perm_db_mode == ENABLE_CACHE) {
 		perm_db_handle = perm_dbf.init(&perm_db_url);
@@ -324,20 +416,44 @@ int init_trusted(void)
 			return -1;
 		}
 
-		perm_trust_table_1 = new_hash_table();
-		if(!perm_trust_table_1)
+		/* initialize the reload lock */
+		if(trusted_table_reload_lock_init()) {
+			LM_ERR("failed to initialize trusted table reload lock\n");
+			goto error;
+		}
+
+		/* allocate both tables */
+		trusted_table_1 = trusted_table_allocate(PERM_HASH_SIZE);
+		if(!trusted_table_1) {
+			LM_ERR("failed to allocate trusted table 1\n");
 			return -1;
-
-		perm_trust_table_2 = new_hash_table();
-		if(!perm_trust_table_2)
+		}
+		trusted_table_2 = trusted_table_allocate(PERM_HASH_SIZE);
+		if(!trusted_table_2) {
+			LM_ERR("failed to allocate trusted table 2\n");
 			goto error;
+		}
 
-		perm_trust_table = (struct trusted_list ***)shm_malloc(
-				sizeof(struct trusted_list **));
-		if(!perm_trust_table)
+		/* now init both tables */
+		if(trusted_table_init(trusted_table_1, PERM_HASH_SIZE)) {
+			LM_ERR("failed to initialize trusted table 1\n");
 			goto error;
+		}
+		if(trusted_table_init(trusted_table_2, PERM_HASH_SIZE)) {
+			LM_ERR("failed to initialize trusted table 2\n");
+			goto error;
+		}
 
-		*perm_trust_table = perm_trust_table_1;
+		/* allocate space for the current table pointer */
+		current_trusted_table = (struct trusted_hash_table **)shm_malloc(
+				sizeof(struct trusted_hash_table *));
+		if(!current_trusted_table) {
+			LM_ERR("failed to allocate shm for the current trusted table "
+				   "pointer.\n");
+			goto error;
+		}
+		/* select */
+		*current_trusted_table = trusted_table_1;
 
 		if(reload_trusted_table() == -1) {
 			LM_CRIT("reload of trusted table failed\n");
@@ -353,18 +469,21 @@ int init_trusted(void)
 	return 0;
 
 error:
-	if(perm_trust_table_1) {
-		free_hash_table(perm_trust_table_1);
-		perm_trust_table_1 = 0;
+	if(trusted_table_1) {
+		trusted_table_destroy(trusted_table_1);
+		trusted_table_1 = NULL;
 	}
-	if(perm_trust_table_2) {
-		free_hash_table(perm_trust_table_2);
-		perm_trust_table_2 = 0;
+	if(trusted_table_2) {
+		trusted_table_destroy(trusted_table_2);
+		trusted_table_2 = NULL;
 	}
-	if(perm_trust_table) {
-		shm_free(perm_trust_table);
-		perm_trust_table = 0;
+	if(current_trusted_table) {
+		shm_free(current_trusted_table);
+		current_trusted_table = NULL;
 	}
+
+	trusted_table_reload_lock_destroy();
+
 	perm_dbf.close(perm_db_handle);
 	perm_db_handle = 0;
 	return -1;
@@ -413,12 +532,28 @@ void perm_ht_timer(unsigned int ticks, void *param)
 			&& *perm_rpc_reload_time > time(NULL) - perm_trusted_table_interval)
 		return;
 
-	LM_DBG("cleaning old trusted table\n");
-	if(*perm_trust_table == perm_trust_table_1) {
-		empty_hash_table(perm_trust_table_2);
-	} else {
-		empty_hash_table(perm_trust_table_1);
+	if(!trusted_table_reload_lock) {
+		LM_ERR("trusted table reload lock not initialized\n");
+		return;
 	}
+
+	lock_get(trusted_table_reload_lock);
+
+	if(!trusted_table_1 || !trusted_table_2 || !current_trusted_table
+			|| !*current_trusted_table) {
+		LM_ERR("NULL pointer to one of the tables, critical error\n");
+		lock_release(trusted_table_reload_lock);
+		return;
+	}
+
+	LM_DBG("cleaning old trusted table\n");
+	if(*current_trusted_table == trusted_table_1) {
+		trusted_table_free_buckets(trusted_table_2, false, true);
+	} else {
+		trusted_table_free_buckets(trusted_table_1, false, true);
+	}
+
+	lock_release(trusted_table_reload_lock);
 }
 
 /*
@@ -426,12 +561,19 @@ void perm_ht_timer(unsigned int ticks, void *param)
  */
 void clean_trusted(void)
 {
-	if(perm_trust_table_1)
-		free_hash_table(perm_trust_table_1);
-	if(perm_trust_table_2)
-		free_hash_table(perm_trust_table_2);
-	if(perm_trust_table)
-		shm_free(perm_trust_table);
+	if(trusted_table_1) {
+		trusted_table_destroy(trusted_table_1);
+		trusted_table_1 = NULL;
+	}
+	if(trusted_table_2) {
+		trusted_table_destroy(trusted_table_2);
+		trusted_table_2 = NULL;
+	}
+	if(current_trusted_table) {
+		shm_free(current_trusted_table);
+		current_trusted_table = NULL;
+	}
+	trusted_table_reload_lock_destroy();
 }
 
 
@@ -642,8 +784,17 @@ int allow_trusted(struct sip_msg *msg, char *src_ip, int proto, char *from_uri)
 		perm_dbf.free_result(perm_db_handle, res);
 		return result;
 	} else {
-		return match_hash_table(
-				*perm_trust_table, msg, src_ip, proto, from_uri);
+		/* take a local snapshot of the current table pointer before matching */
+		struct trusted_hash_table *trusted_table = NULL;
+
+		if(!current_trusted_table || !*current_trusted_table) {
+			LM_ERR("trusted table not initialized\n");
+			return -1;
+		}
+
+		trusted_table = *current_trusted_table;
+
+		return match_hash_table(trusted_table, msg, src_ip, proto, from_uri);
 	}
 }
 

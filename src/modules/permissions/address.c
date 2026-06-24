@@ -36,6 +36,7 @@
 #include "../../core/ip_addr.h"
 #include "../../core/resolve.h"
 #include "../../core/mem/shm_mem.h"
+#include "../../core/locking.h"
 #include "../../core/parser/msg_parser.h"
 #include "../../core/parser/parse_from.h"
 #include "../../core/usr_avp.h"
@@ -44,34 +45,125 @@
 
 #define TABLE_VERSION 6
 
-struct addr_list ***perm_addr_table =
-		NULL; /* Ptr to current address hash table ptr */
-struct addr_list **perm_addr_table_1 =
-		NULL; /* Pointer to address hash table 1 */
-struct addr_list **perm_addr_table_2 =
-		NULL; /* Pointer to address hash table 2 */
+struct address_hash_table **perm_addr_table =
+		NULL; /* pointer to the current hash table (to its pointer) */
+struct address_hash_table *perm_addr_table_1 = NULL; /* hash table 1 */
+struct address_hash_table *perm_addr_table_2 = NULL; /* hash table 2 */
 
 struct subnet **perm_subnet_table = NULL;  /* Ptr to current subnet table */
 struct subnet *perm_subnet_table_1 = NULL; /* Ptr to subnet table 1 */
 struct subnet *perm_subnet_table_2 = NULL; /* Ptr to subnet table 2 */
 
-struct domain_name_list ***perm_domain_table =
-		NULL; /* Ptr to current domain name table */
-static struct domain_name_list **perm_domain_table_1 =
-		NULL; /* Ptr to domain name table 1 */
-static struct domain_name_list **perm_domain_table_2 =
-		NULL; /* Ptr to domain name table 2 */
+struct domain_hash_table **perm_domain_table =
+		NULL; /* pointer to the current hash table (to its pointer) */
+static struct domain_hash_table *perm_domain_table_1 = NULL; /* hash table 1 */
+static struct domain_hash_table *perm_domain_table_2 = NULL; /* hash table 2 */
 
 static db1_con_t *perm_db_handle = 0;
 static db_func_t perm_dbf;
 
 extern str perm_address_file;
 
+/**
+ * These locks serializes address and domain tables
+ * maintenance operations accordingly.
+ *
+ * - explicit RPC reloads
+ * - timer cleanup of the inactive table
+ *
+ * It must not be used in the normal lookup path (SIP traffic),
+ * only reloading.
+ */
+static gen_lock_t *perm_address_tables_lock = NULL;
+static gen_lock_t *perm_domain_tables_lock = NULL;
+
+/**
+ * Locks design.
+ *
+ * Reload path:
+ * 1. take global maintenance lock;
+ * 2. use per-bucket locks internally through reinit/insert;
+ * 3. swap current table (global pointer);
+ * 4. release global maintenance lock;
+ */
+
+static int address_tables_lock_init(void)
+{
+	gen_lock_t *table_lock;
+
+	if(perm_address_tables_lock)
+		return 0;
+
+	table_lock = lock_alloc();
+	if(!table_lock) {
+		LM_ERR("failed to allocate address tables lock\n");
+		return -1;
+	}
+
+	if(!lock_init(table_lock)) {
+		LM_ERR("failed to initialize address tables lock\n");
+		lock_dealloc(table_lock);
+		return -1;
+	}
+
+	perm_address_tables_lock = table_lock;
+	return 0;
+}
+
+static void address_tables_lock_destroy(void)
+{
+	if(!perm_address_tables_lock)
+		return;
+
+	lock_destroy(perm_address_tables_lock);
+	lock_dealloc(perm_address_tables_lock);
+	perm_address_tables_lock = NULL;
+}
+
+/**
+ * TODO: a separate global lock for domain table
+ * is introduced to be able split API in the future
+ * and make address and domain tables be independent
+ * in terms of handling. (for users it's transparent)
+ */
+static int domain_tables_lock_init(void)
+{
+	gen_lock_t *table_lock;
+
+	if(perm_domain_tables_lock)
+		return 0;
+
+	table_lock = lock_alloc();
+	if(!table_lock) {
+		LM_ERR("failed to allocate domain tables lock\n");
+		return -1;
+	}
+
+	if(!lock_init(table_lock)) {
+		LM_ERR("failed to initialize domain tables lock\n");
+		lock_dealloc(table_lock);
+		return -1;
+	}
+
+	perm_domain_tables_lock = table_lock;
+	return 0;
+}
+
+static void domain_tables_lock_destroy(void)
+{
+	if(!perm_domain_tables_lock)
+		return;
+
+	lock_destroy(perm_domain_tables_lock);
+	lock_dealloc(perm_domain_tables_lock);
+	perm_domain_tables_lock = NULL;
+}
+
 typedef struct address_tables_group
 {
-	struct addr_list **address_table;
+	struct address_hash_table *address_table;
 	struct subnet *subnet_table;
-	struct domain_name_list **domain_table;
+	struct domain_hash_table *domain_table;
 
 } address_tables_group_t;
 
@@ -119,7 +211,7 @@ int reload_address_insert(address_tables_group_t *atg, unsigned int gid,
 	if(ipa != NULL) {
 		if((ipa->af == AF_INET6 && mask == 128)
 				|| (ipa->af == AF_INET && mask == 32)) {
-			if(addr_hash_table_insert(atg->address_table, gid, ipa, port, tagv)
+			if(address_table_insert(atg->address_table, gid, ipa, port, tagv)
 					== -1) {
 				LM_ERR("hash table problem\n");
 				return -1;
@@ -137,8 +229,7 @@ int reload_address_insert(address_tables_group_t *atg, unsigned int gid,
 					ips->len, ips->s, port, mask);
 		}
 	} else {
-		if(domain_name_table_insert(atg->domain_table, gid, ips, port, tagv)
-				== -1) {
+		if(domain_table_insert(atg->domain_table, gid, ips, port, tagv) == -1) {
 			LM_ERR("domain name table problem\n");
 			return -1;
 		}
@@ -456,21 +547,20 @@ error:
 	return -1;
 }
 
-/*
- * Reload addr table to new hash table and when done, make new hash table
- * current one.
+/**
+ * Caller must hold `perm_address_tables_lock`.
  */
-int reload_address_table(void)
+static int reload_address_table_unlocked(void)
 {
 	int ret = 0;
 	address_tables_group_t atg;
 
 	/* Choose new hash table and free its old contents */
 	if(*perm_addr_table == perm_addr_table_1) {
-		empty_addr_hash_table(perm_addr_table_2);
+		empty_address_table(perm_addr_table_2);
 		atg.address_table = perm_addr_table_2;
 	} else {
-		empty_addr_hash_table(perm_addr_table_1);
+		empty_address_table(perm_addr_table_1);
 		atg.address_table = perm_addr_table_1;
 	}
 
@@ -485,10 +575,10 @@ int reload_address_table(void)
 
 	/* Choose new domain name table */
 	if(*perm_domain_table == perm_domain_table_1) {
-		empty_domain_name_table(perm_domain_table_2);
+		empty_domain_table(perm_domain_table_2);
 		atg.domain_table = perm_domain_table_2;
 	} else {
-		empty_domain_name_table(perm_domain_table_1);
+		empty_domain_table(perm_domain_table_1);
 		atg.domain_table = perm_domain_table_1;
 	}
 
@@ -506,50 +596,86 @@ int reload_address_table(void)
 	*perm_domain_table = atg.domain_table;
 
 	LM_DBG("address table reloaded successfully.\n");
+	return ret;
+}
 
+/**
+ * Reload addr table to new hash table and when done,
+ * make new hash table current one.
+ *
+ * Acquires the global `perm_address_tables_lock` lock.
+ */
+int reload_address_table(void)
+{
+	int ret;
+
+	if(!perm_address_tables_lock || !perm_domain_tables_lock) {
+		LM_ERR("address/domain tables locks are not initialized\n");
+		return -1;
+	}
+
+	/* Global lock order:
+	 * address tables -> domain tables -> per-bucket lock. */
+	lock_get(perm_address_tables_lock);
+	lock_get(perm_domain_tables_lock);
+	ret = reload_address_table_unlocked();
+	lock_release(perm_domain_tables_lock);
+	lock_release(perm_address_tables_lock);
 
 	return ret;
 }
 
-/*
+/**
  * Wrapper to reload addr table from mi or rpc
- * we need to open the db_handle
+ * we need to open the db_handle.
+ *
+ * Acquires the global `perm_address_tables_lock` lock.
  */
 int reload_address_table_cmd(void)
 {
+	int ret = -1;
+
+	if(!perm_address_tables_lock || !perm_domain_tables_lock) {
+		LM_ERR("address/domain tables locks are not initialized\n");
+		return -1;
+	}
+
+	lock_get(perm_address_tables_lock);
+	lock_get(perm_domain_tables_lock);
+
 	if(perm_address_file.s == NULL) {
 		if(!perm_db_url.s) {
 			LM_ERR("db_url not set\n");
-			return -1;
+			goto done;
 		}
 
 		if(!perm_db_handle) {
 			perm_db_handle = perm_dbf.init(&perm_db_url);
 			if(!perm_db_handle) {
 				LM_ERR("unable to connect database\n");
-				return -1;
+				goto done;
 			}
 		}
 	}
 
-	if(reload_address_table() != 1) {
-		if(perm_address_file.s == NULL) {
-			perm_dbf.close(perm_db_handle);
-			perm_db_handle = 0;
-		}
-		return -1;
-	}
+	if(reload_address_table_unlocked() != 1)
+		goto done;
 
-	if(perm_address_file.s == NULL) {
+	ret = 1;
+
+done:
+	if(perm_address_file.s == NULL && perm_db_handle) {
 		perm_dbf.close(perm_db_handle);
 		perm_db_handle = 0;
 	}
 
-	return 1;
+	lock_release(perm_domain_tables_lock);
+	lock_release(perm_address_tables_lock);
+	return ret;
 }
 
 /*
- * Initialize data structures
+ * Initialize data structures for address table.
  */
 int init_addresses(void)
 {
@@ -589,16 +715,20 @@ int init_addresses(void)
 		}
 	}
 
-	perm_addr_table_1 = new_addr_hash_table();
+	if(address_tables_lock_init() < 0)
+		goto error;
+	if(domain_tables_lock_init() < 0)
+		goto error;
+
+	perm_addr_table_1 = address_table_allocate(PERM_HASH_SIZE);
 	if(!perm_addr_table_1)
 		return -1;
 
-	perm_addr_table_2 = new_addr_hash_table();
+	perm_addr_table_2 = address_table_allocate(PERM_HASH_SIZE);
 	if(!perm_addr_table_2)
 		goto error;
 
-	perm_addr_table =
-			(struct addr_list ***)shm_malloc(sizeof(struct addr_list **));
+	perm_addr_table = shm_malloc(sizeof(*perm_addr_table));
 	if(!perm_addr_table) {
 		LM_ERR("no more shm memory for addr_hash_table\n");
 		goto error;
@@ -622,16 +752,15 @@ int init_addresses(void)
 
 	*perm_subnet_table = perm_subnet_table_1;
 
-	perm_domain_table_1 = new_domain_name_table();
+	perm_domain_table_1 = domain_table_allocate(PERM_HASH_SIZE);
 	if(!perm_domain_table_1)
 		goto error;
 
-	perm_domain_table_2 = new_domain_name_table();
+	perm_domain_table_2 = domain_table_allocate(PERM_HASH_SIZE);
 	if(!perm_domain_table_2)
 		goto error;
 
-	perm_domain_table = (struct domain_name_list ***)shm_malloc(
-			sizeof(struct domain_name_list **));
+	perm_domain_table = shm_malloc(sizeof(*perm_domain_table));
 	if(!perm_domain_table) {
 		LM_ERR("no more shm memory for domain name table\n");
 		goto error;
@@ -654,11 +783,11 @@ int init_addresses(void)
 
 error:
 	if(perm_addr_table_1) {
-		free_addr_hash_table(perm_addr_table_1);
+		address_table_destroy(perm_addr_table_1);
 		perm_addr_table_1 = 0;
 	}
 	if(perm_addr_table_2) {
-		free_addr_hash_table(perm_addr_table_2);
+		address_table_destroy(perm_addr_table_2);
 		perm_addr_table_2 = 0;
 	}
 	if(perm_addr_table) {
@@ -679,11 +808,11 @@ error:
 	}
 
 	if(perm_domain_table_1) {
-		free_domain_name_table(perm_domain_table_1);
+		domain_table_destroy(perm_domain_table_1);
 		perm_domain_table_1 = 0;
 	}
 	if(perm_domain_table_2) {
-		free_domain_name_table(perm_domain_table_2);
+		domain_table_destroy(perm_domain_table_2);
 		perm_domain_table_2 = 0;
 	}
 	if(perm_domain_table) {
@@ -692,9 +821,13 @@ error:
 	}
 
 	if(perm_address_file.s == NULL) {
-		perm_dbf.close(perm_db_handle);
+		if(perm_db_handle)
+			perm_dbf.close(perm_db_handle);
 		perm_db_handle = 0;
 	}
+
+	domain_tables_lock_destroy();
+	address_tables_lock_destroy();
 	return -1;
 }
 
@@ -704,24 +837,38 @@ error:
  */
 void clean_addresses(void)
 {
-	if(perm_addr_table_1)
-		free_addr_hash_table(perm_addr_table_1);
-	if(perm_addr_table_2)
-		free_addr_hash_table(perm_addr_table_2);
-	if(perm_addr_table)
+	if(perm_addr_table_1) {
+		address_table_destroy(perm_addr_table_1);
+		perm_addr_table_1 = NULL;
+	}
+	if(perm_addr_table_2) {
+		address_table_destroy(perm_addr_table_2);
+		perm_addr_table_2 = NULL;
+	}
+	if(perm_addr_table) {
 		shm_free(perm_addr_table);
+		perm_addr_table = NULL;
+	}
 	if(perm_subnet_table_1)
 		free_subnet_table(perm_subnet_table_1);
 	if(perm_subnet_table_2)
 		free_subnet_table(perm_subnet_table_2);
 	if(perm_subnet_table)
 		shm_free(perm_subnet_table);
-	if(perm_domain_table_1)
-		free_domain_name_table(perm_domain_table_1);
-	if(perm_domain_table_2)
-		free_domain_name_table(perm_domain_table_2);
-	if(perm_domain_table)
+	if(perm_domain_table_1) {
+		domain_table_destroy(perm_domain_table_1);
+		perm_domain_table_1 = NULL;
+	}
+	if(perm_domain_table_2) {
+		domain_table_destroy(perm_domain_table_2);
+		perm_domain_table_2 = NULL;
+	}
+	if(perm_domain_table) {
 		shm_free(perm_domain_table);
+		perm_domain_table = NULL;
+	}
+	domain_tables_lock_destroy();
+	address_tables_lock_destroy();
 }
 
 
@@ -733,7 +880,7 @@ int allow_address(sip_msg_t *_msg, int addr_group, str *ips, int port)
 
 	if(ipa) {
 		if(perm_addr_table
-				&& match_addr_hash_table(*perm_addr_table, addr_group, ipa,
+				&& match_address_table(*perm_addr_table, addr_group, ipa,
 						   (unsigned int)port)
 						   == 1) {
 			return 1;
@@ -745,7 +892,7 @@ int allow_address(sip_msg_t *_msg, int addr_group, str *ips, int port)
 		}
 	} else {
 		if(perm_domain_table) {
-			return match_domain_name_table(
+			return match_domain_table(
 					*perm_domain_table, addr_group, ips, (unsigned int)port);
 		}
 	}
@@ -790,7 +937,7 @@ int allow_source_address(sip_msg_t *_msg, int addr_group)
 			_msg->rcv.src_ip.u.addr32[0], _msg->rcv.src_port);
 
 	if(perm_addr_table
-			&& match_addr_hash_table(*perm_addr_table, addr_group,
+			&& match_address_table(*perm_addr_table, addr_group,
 					   &_msg->rcv.src_ip, _msg->rcv.src_port)
 					   == 1) {
 		return 1;
@@ -833,7 +980,7 @@ int ki_allow_source_address_group(sip_msg_t *_msg)
 	LM_DBG("looking for <%x, %u> in address table\n",
 			_msg->rcv.src_ip.u.addr32[0], _msg->rcv.src_port);
 	if(perm_addr_table) {
-		group = find_group_in_addr_hash_table(
+		group = find_group_in_address_table(
 				*perm_addr_table, &_msg->rcv.src_ip, _msg->rcv.src_port);
 		LM_DBG("Found <%d>\n", group);
 
@@ -878,7 +1025,7 @@ int ki_allow_address_group(sip_msg_t *_msg, str *_addr, int _port)
 		LM_DBG("looking for <%.*s, %u> in address table\n", _addr->len,
 				_addr->s, (unsigned int)_port);
 		if(perm_addr_table) {
-			group = find_group_in_addr_hash_table(
+			group = find_group_in_address_table(
 					*perm_addr_table, ipa, (unsigned int)_port);
 			LM_DBG("Found address in group <%d>\n", group);
 
@@ -896,7 +1043,7 @@ int ki_allow_address_group(sip_msg_t *_msg, str *_addr, int _port)
 		LM_DBG("looking for <%.*s, %u> in domain_name table\n", _addr->len,
 				_addr->s, (unsigned int)_port);
 		if(perm_domain_table) {
-			group = find_group_in_domain_name_table(
+			group = find_group_in_domain_table(
 					*perm_domain_table, _addr, (unsigned int)_port);
 			LM_DBG("Found a match of domain_name in group <%d>\n", group);
 		}

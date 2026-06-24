@@ -45,8 +45,7 @@ int rpc_check_reload(rpc_t *rpc, void *ctx)
 		rpc->fault(ctx, 500, "ongoing reload");
 		return -1;
 	}
-	// we are reloading, don't allow new reloads
-	*perm_rpc_reload_time = time(NULL) + 86400;
+	*perm_rpc_reload_time = time(NULL);
 	return 0;
 }
 
@@ -64,7 +63,7 @@ void rpc_trusted_reload(rpc_t *rpc, void *c)
 	if(perm_db_mode == ENABLE_CACHE) {
 		if(reload_trusted_table_cmd() != 1) {
 			rpc->fault(c, 500, "Reload failed.");
-			goto done;
+			return;
 		}
 		rpc->rpl_printf(c, "Reload OK");
 	} else {
@@ -72,11 +71,6 @@ void rpc_trusted_reload(rpc_t *rpc, void *c)
 			   "disabled.\n");
 		rpc->fault(c, 500, "Reload skipped (disabled cache)");
 	}
-
-done:
-	// reloading is done
-	*perm_rpc_reload_time = time(NULL);
-	return;
 }
 
 
@@ -86,12 +80,12 @@ done:
 void rpc_trusted_dump(rpc_t *rpc, void *c)
 {
 
-	if(perm_trust_table == NULL) {
+	if(current_trusted_table == NULL) {
 		rpc->fault(c, 500, "No trusted table");
 		return;
 	}
 
-	if(hash_table_rpc_print(*perm_trust_table, rpc, c) < 0) {
+	if(hash_table_rpc_print(*current_trusted_table, rpc, c) < 0) {
 		LM_DBG("failed to print a hash_table dump\n");
 		return;
 	}
@@ -112,14 +106,10 @@ void rpc_address_reload(rpc_t *rpc, void *c)
 
 	if(reload_address_table_cmd() != 1) {
 		rpc->fault(c, 500, "Reload failed.");
-		goto done;
+		return;
 	}
 
 	rpc->rpl_printf(c, "Reload OK");
-done:
-	// reloading is done
-	*perm_rpc_reload_time = time(NULL);
-	return;
 }
 
 
@@ -133,7 +123,7 @@ void rpc_address_dump(rpc_t *rpc, void *c)
 		rpc->fault(c, 500, "No address table");
 		return;
 	}
-	if(addr_hash_table_rpc_print(*perm_addr_table, rpc, c) < 0) {
+	if(address_table_rpc_print(*perm_addr_table, rpc, c) < 0) {
 		LM_DBG("failed to print address table dump\n");
 	}
 	return;
@@ -167,7 +157,7 @@ void rpc_domain_name_dump(rpc_t *rpc, void *c)
 		rpc->fault(c, 500, "No domain list table");
 		return;
 	}
-	if(domain_name_table_rpc_print(*perm_domain_table, rpc, c) < 0) {
+	if(domain_table_rpc_print(*perm_domain_table, rpc, c) < 0) {
 		LM_DBG("failed to print domain table dump\n");
 	}
 	return;
